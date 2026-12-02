@@ -7,9 +7,9 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parent
 OUT=ROOT/'research_results'; OUT.mkdir(exist_ok=True)
 TODAY=dt.date.today(); END=TODAY+dt.timedelta(days=365)
-UA='EventIntelligenceResearch/0.5'; session=requests.Session(); session.headers['User-Agent']=UA
-logs=[]; robots={}; seen=set(); results=[]
-VERSION='0.5'; COMMIT=os.getenv('GITHUB_SHA','local')
+UA='EventIntelligenceResearch/0.6'; session=requests.Session(); session.headers['User-Agent']=UA
+logs=[]; robots={}; seen=set(); results=[]; rejected=[]; accepted_keys=set(); accepted_urls=set(); page_cache={}
+VERSION='0.6'; COMMIT=os.getenv('GITHUB_SHA','local')
 def read(name):
  with (ROOT/name).open(encoding='utf-8-sig',newline='') as f:return list(csv.DictReader(f))
 def write(name, rows, fields):
@@ -64,7 +64,7 @@ def extract(soup,page,provider):
    url=u.urljoin(page,raw); p=u.urlsplit(url)
    if p.scheme not in ('http','https') or not title:continue
    date=start.strftime('%d %B %Y'); key=(norm(title),date)
-   if urlkey(url) in known or key in titles or key in seen:continue
+   # Deduplication follows validation, so invalid records cannot suppress valid ones.
    end=''
    try:end=isoparse(e['endDate']).date().strftime('%d %B %Y')
    except (KeyError,ValueError,TypeError):pass
@@ -148,7 +148,7 @@ def html_extract(soup,page,provider):
  dates,evidence=contextual_dates(h,scope)
  if len(dates)!=1:return 'Ambiguous or missing date ('+evidence+'): '+str(dates)
  start,end=dates[0]; date=start.strftime('%d %B %Y');key=(norm(title),date)
- if urlkey(page) in known or key in titles or key in seen:return 'Possible duplicate'
+ # Deduplication follows validation.
  meta=soup.find('meta',attrs={'name':'description'});desc=meta.get('content','') if meta else ''
  row=dict.fromkeys(fields,'');row.update({'Title/Name':title,'Start Date':date,'End Date':end.strftime('%d %B %Y') if end else '', 'Event Description':desc,'Event URL':page,'Suggested Keywords':keywords(title,desc),'Research Source':page,'Review Status':'HTML candidate - verify '+evidence});results.append(row);seen.add(key);return 'HTML candidate extracted: '+evidence
 
@@ -163,7 +163,7 @@ def enrich(row):
  for city,country in [('London','United Kingdom'),('Dubai','United Arab Emirates'),('Manchester','United Kingdom'),('Birmingham','United Kingdom'),('Edinburgh','United Kingdom'),('Glasgow','United Kingdom'),('Bristol','United Kingdom'),('Cardiff','United Kingdom'),('Belfast','United Kingdom'),('Farnborough','United Kingdom'),('Paris','France'),('Munich','Germany'),('Frankfurt','Germany')]:
   if not row['City'] and re.search(r'\b(?:in|at)\s+(?:[^,.]{0,45}\s+in\s+)?'+city+r'\b',desc,re.I):
    row['City']=city; row['Country']=row['Country'] or country
- row['Confidence']='Medium' if row['Review Status'].startswith('HTML') else 'Higher (structured data)'
+ row['Confidence']='Pending validation'
  row['Engine Version']=VERSION; row['Commit']=COMMIT
  row['Research Provider']=row.pop('_provider','')
  return row
@@ -190,19 +190,85 @@ def sitemap_links(home):
   logs.append({'Engine Version':VERSION,'Commit':COMMIT,'Provider':current_provider,'URL':url,'Status':status,'Candidates':0})
  return list(dict.fromkeys(found))[:6]
 
+
+RELEVANT = re.compile(r"\b(defen[cs]e|military|armed forces|warfare|war studies|security|cyber\w*|aerospace|aviation|airshow|space|satellite|quantum|artificial intelligence|AI|robotics|autonomous|engineering|technology|innovation|intelligence|geopolitic\w*|statecraft|strategic|conflict|deterrence|nuclear|maritime|naval|missile|radar|semiconductor\w*|energy|STEM|manufacturing)\b",re.I)
+EXCLUDE = re.compile(r"\b(UCAS|open day|university applications?|applying to university|PhD proposal|funding masterclass|student recruitment|del Pezzo|planetary formation|feminism today)\b",re.I)
+GENERIC = re.compile(r"^(home|news|events?|upcoming events|all events|what.s on|LSE events|King.s College London|events for .+|calendar|event listing)$",re.I)
+def date_key(value):
+ from dateutil.parser import parse
+ try:return (isoparse(value) if re.match(r"^\d{4}-\d{2}-\d{2}",value or "") else parse(value,dayfirst=True)).date().isoformat()
+ except (ValueError,TypeError,OverflowError):return ''
+def identity(row):return (norm(row['Title/Name']),date_key(row['Start Date']))
+def canonical(url):
+ p=u.urlsplit(url);return (p.hostname.lower().removeprefix('www.') if p.hostname else '',re.sub('/+','/',p.path).rstrip('/').lower(),tuple(sorted((k,v) for k,v in u.parse_qsl(p.query) if not k.startswith('utm_') and k not in ('fbclid','gclid'))))
+def generic_url(url):
+ p=u.urlsplit(url); path=p.path.strip('/').lower()
+ return (not path and not p.query) or bool(re.search(r'//',p.path)) or (not p.query and path.split('/')[-1] in ('events','event','news','calendar','whats-on','upcoming-events','conferences'))
+def title_matches(a,b):
+ a,b=norm(a),norm(b)
+ return bool(a and b and (a==b or (min(len(a),len(b))>=12 and (a in b or b in a))))
+def validate(row,soup):
+ title=row['Title/Name']; url=row['Event URL']; desc=row['Event Description']
+ if GENERIC.fullmatch(title.strip()) or len(title.strip())<8:return 'Generic or missing title'
+ if EXCLUDE.search(title):return 'Excluded topic'
+ if not RELEVANT.search(title+' '+desc):return 'No relevance signal; manual review'
+ if generic_url(url):return 'Generic or malformed event URL'
+ h,scope=event_scope(soup); heading=h.get_text(' ',strip=True) if h else ''
+ if not title_matches(title,heading):return 'Event title not confirmed by destination heading'
+ dates,_=contextual_dates(h,scope)
+ if dates and date_key(row['Start Date']) not in {d.isoformat() for d,e in dates}:return 'Destination date conflict'
+ if not dates:
+  matching=False
+  for tag in soup.find_all('script',type='application/ld+json'):
+   try:
+    for e in nodes(json.loads(tag.string or tag.get_text())):
+     if title_matches(title,clean(e.get('name'))) and date_key(e.get('startDate'))==date_key(row['Start Date']):matching=True
+   except (ValueError,TypeError):pass
+  if not matching:return 'Destination date not confirmed'
+ if row['End Date'] and date_key(row['End Date'])<date_key(row['Start Date']):return 'End date precedes start date'
+ if identity(row) in accepted_keys or canonical(url) in accepted_urls:return 'Duplicate title/date or URL'
+ return ''
+def validate_batch(rows,soup,actual):
+ for row in rows:
+  row=enrich(row); reason=''; url=row['Event URL']
+  if GENERIC.fullmatch(row['Title/Name'].strip()) or generic_url(url) or EXCLUDE.search(row['Title/Name']) or not RELEVANT.search(row['Title/Name']+' '+row['Event Description']):
+   reason=validate(row,soup)
+  else:
+   try:
+    target=soup if canonical(url)==canonical(actual) else fetch(url)
+    row['Event URL']=target.final_url
+    reason=validate(row,target)
+    if not reason:
+     h,scope=event_scope(target); text=scope.get_text(' ',strip=True)
+     if not row['Event Description']:
+      paras=[p.get_text(' ',strip=True) for p in scope.find_all('p') if len(p.get_text(' ',strip=True))>80]; row['Event Description']=next(iter(paras),'')[:600]
+     if not row['Delivered by/ Main Sponsor']:
+      m=re.search(r'(?:organised by|organized by|hosted by)\s*[:–-]?\s*([^.;|]{3,100})',text,re.I)
+      if m:row['Delivered by/ Main Sponsor']=m[1].strip()
+     if not row['Delivery Type'] and re.search(r'\b(venue:|location:)\s*[^.]{3,80}',text,re.I) and not re.search(r'\b(online|virtual|hybrid)\b',text,re.I):row['Delivery Type']='In Person'
+     row['Suggested Keywords']=keywords(row['Title/Name'],row['Event Description']);row['_provider']=row['Research Provider'];row=enrich(row)
+   except Exception as exc:reason='Destination verification failed: '+str(exc)
+  row['Validation Reason']=reason or 'Title, date, relevance and destination checks passed'
+  row['Review Status']='Rejected / review' if reason else 'Accepted candidate - manual verification required'
+  row['Confidence']='Unverified' if reason else 'Validated signals (not independently verified)'
+  if reason:rejected.append(row)
+  else:
+   accepted_keys.add(identity(row));accepted_urls.add(canonical(row['Event URL']));results.append(row)
+
 def run():
  global existing,fields,known,titles,current_provider
  existing=read('Database_with_Keywords.csv'); fields=list(existing[0]); known={urlkey(r['Event URL']) for r in existing if r['Event URL']}; titles={(norm(r['Title/Name']),r['Start Date']) for r in existing}
+ accepted_keys.update(identity(r) for r in existing);accepted_urls.update(canonical(r['Event URL']) for r in existing if r['Event URL'])
  providers=[r for r in read('Search By Tool.csv') if r['World Region'].strip()=='United Kingdom' and r['Home Page URL'].startswith('http')][:50]
  coverage=[]
  for r in providers:
-  name=r['Search By']; current_provider=name; home=r['Home Page URL']; pages=[home]; first=len(logs); initial=len(results)
+  name=r['Search By']; current_provider=name; home=r['Home Page URL']; pages=[home]; first=len(logs); initial=len(results); rejected_initial=len(rejected)
   visited=set()
   for page in pages:
    if len(visited)>=16:break
    if page in visited:continue
    visited.add(page)
-   before=len(results)
+   before=len(results); rejected_before=len(rejected)
    try:
     soup=fetch(page);actual=soup.final_url;extract(soup,actual,name)
     status='OK: structured candidate' if len(results)>before else 'OK: '+html_extract(soup,actual,name)
@@ -211,11 +277,14 @@ def run():
     if len(visited)==1:
      extra=sitemap_links(actual); pages[5:5]=[x for x in extra if x not in pages]
    except Exception as exc:status=str(exc)
-   for row in results[before:]:row['_provider']=name
+   batch=results[before:];del results[before:]
+   for row in batch:row['_provider']=name
+   validate_batch(batch,soup if batch else None,actual if batch else page)
    logs.append({'Engine Version':VERSION,'Commit':COMMIT,'Provider':name,'URL':page,'Status':status,'Candidates':len(results)-before});print(name,page,status,flush=True)
-  checks=logs[first:]; coverage.append({'Provider':name,'Homepage':home,'Checks':len(checks),'Successful checks':sum(x['Status'].startswith('OK:') for x in checks),'Candidates':len(results)-initial})
- write('provider_coverage.csv',coverage,['Provider','Homepage','Checks','Successful checks','Candidates'])
- write('candidate_events.csv',[enrich(r) for r in results],fields+['Research Source','Review Status','Confidence','Engine Version','Commit','Research Provider']);write('research_log.csv',logs,['Engine Version','Commit','Provider','URL','Status','Candidates']);print(f'{len(results)} candidates; master unchanged')
+  checks=logs[first:]; coverage.append({'Provider':name,'Homepage':home,'Checks':len(checks),'Successful checks':sum(x['Status'].startswith('OK:') for x in checks),'Candidates':len(results)-initial,'Rejected':len(rejected)-rejected_initial})
+ write('provider_coverage.csv',coverage,['Provider','Homepage','Checks','Successful checks','Candidates','Rejected'])
+ output_fields=fields+['Research Source','Review Status','Confidence','Engine Version','Commit','Research Provider','Validation Reason']
+ write('candidate_events.csv',results,output_fields);write('rejected_candidates.csv',rejected,output_fields);write('research_log.csv',logs,['Engine Version','Commit','Provider','URL','Status','Candidates']);print(f'{len(results)} candidates; master unchanged')
 
 def self_test():
  global TODAY,END
@@ -227,7 +296,15 @@ def self_test():
    ('<main><h1>Conference</h1><p>18 February 2027</p><p>20 March 2027</p></main>',[(dt.date(2027,2,18),None),(dt.date(2027,3,20),None)])]:
    h,scope=event_scope(BeautifulSoup(html,'html.parser')); actual,_=contextual_dates(h,scope); assert actual==expected,(actual,expected)
  finally:TODAY,END=saved
- print('V0.5 regression tests passed',flush=True)
+ assert generic_url('https://example.org/events')
+ assert generic_url('https://example.org/events//test')
+ assert not generic_url('https://example.org/events/quantum')
+ assert title_matches('Quantum conference','Quantum conference 2027')
+ assert not title_matches('University homepage','Quantum conference')
+ assert date_key('02 December 2026')==date_key('2026-12-02')
+ assert EXCLUDE.search('Applying to university through UCAS')
+ assert RELEVANT.search('Quantum technology conference')
+ print('V0.6 regression tests passed',flush=True)
 if __name__=='__main__':
  self_test()
  import sys
