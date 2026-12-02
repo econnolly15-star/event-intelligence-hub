@@ -7,9 +7,9 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parent
 OUT=ROOT/'research_results'; OUT.mkdir(exist_ok=True)
 TODAY=dt.date.today(); END=TODAY+dt.timedelta(days=365)
-UA='EventIntelligenceResearch/0.3'; session=requests.Session(); session.headers['User-Agent']=UA
+UA='EventIntelligenceResearch/0.4'; session=requests.Session(); session.headers['User-Agent']=UA
 logs=[]; robots={}; seen=set(); results=[]
-VERSION='0.3'; COMMIT=os.getenv('GITHUB_SHA','local')
+VERSION='0.4'; COMMIT=os.getenv('GITHUB_SHA','local')
 def read(name):
  with (ROOT/name).open(encoding='utf-8-sig',newline='') as f:return list(csv.DictReader(f))
 def write(name, rows, fields):
@@ -45,7 +45,7 @@ def keywords(title,desc):
 def norm(s):return re.sub(r'\W+','',s.lower())
 def urlkey(s):
  p=u.urlsplit(s);return (p.netloc.lower(),p.path.rstrip('/'))
-existing=read('Database_with_Keywords.csv'); fields=list(existing[0]); known={urlkey(r['Event URL']) for r in existing if r['Event URL']}; titles={(norm(r['Title/Name']),r['Start Date']) for r in existing}
+existing=[]; fields=[]; known=set(); titles=set()
 def extract(soup,page,provider):
  for tag in soup.find_all('script',type='application/ld+json'):
   try:data=json.loads(tag.string or tag.get_text())
@@ -81,15 +81,10 @@ def links(soup,page):
  return sorted(found,key=lambda x:-found[x])[:12]
 MONTH=r'(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)'
 DATE=re.compile(r'\b(\d{1,2})(?:st|nd|rd|th)?(?:\s*[-–—]\s*(\d{1,2}))?\s+('+MONTH+r')\s+(20\d{2})\b',re.I)
-def html_extract(soup,page,provider):
- h=soup.find('h1'); title=clean(h.get_text(' ',strip=True)) if h else ''
- if not title or re.fullmatch(r'events?|upcoming events|news|home|conferences|what.s on',title,re.I):return 'No specific event heading'
- if not re.search(r'event|conference|webinar|summit|airshow|exhibition|forum|workshop|lecture|symposium',page+' '+title,re.I):return 'No event-specific signal'
- main=soup.find('main') or soup.find('article') or soup
- text=main.get_text(' ',strip=True)
- if re.search(r'\b(event cancelled|event canceled|event postponed)\b',text,re.I):return 'Cancellation/postponement signal'
+def date_pairs(scope):
+ text=scope.get_text(' ',strip=True)
  dates=[]
- for t in main.find_all('time',datetime=True):
+ for t in scope.find_all('time',datetime=True):
   try:
    d=isoparse(t['datetime']).date()
    if TODAY<=d<=END:dates.append((d,None))
@@ -107,11 +102,54 @@ def html_extract(soup,page,provider):
    if TODAY<=d<=END and (not e or e>=d):dates.append((d,e))
   except ValueError:pass
  dates=list(set(dates)); dates=[(d,e) for d,e in dates if e or not any(a==d and b for a,b in dates)]
- if len(dates)!=1:return 'No unique explicit future date/range: '+str(sorted(str(x) for x in dates))
+ return dates
+
+def event_scope(soup):
+ # Work on a copy: discovery still needs the original links.
+ copy=BeautifulSoup(str(soup),'html.parser')
+ for tag in copy.select('nav, aside, footer, script, style, [role="navigation"], .related-events, .related-posts, .upcoming-events, .event-sidebar, .sidebar, .recommendations'):
+  tag.decompose()
+ h=copy.find('h1')
+ if not h:return None,None
+ scope=h.find_parent('article') or h.find_parent('main') or copy.find('main') or copy
+ # Prefer explicitly labelled date blocks near the main heading.
+ return h,scope
+
+def contextual_dates(h,scope):
+ blocks=[]
+ for tag in scope.find_all(True):
+  if tag.name not in ('div','p','span','section','time','dd','li'):continue
+  attrs=' '.join(tag.get('class',[]))+' '+str(tag.get('id',''))+' '+str(tag.get('itemprop',''))
+  text=tag.get_text(' ',strip=True)
+  if len(text)>350:continue
+  if re.search(r'event[-_ ]?(date|time)|startDate|date[-_ ]?(display|range)|^date$',attrs,re.I) or re.match(r'^(event date|date|when)\s*:',text,re.I):
+   blocks.extend(date_pairs(tag))
+ def unique(ds):
+  ds=set(ds);return sorted(((d,e) for d,e in ds if e or not any(a==d and b for a,b in ds)),key=lambda x:(x[0],x[1] or x[0]))
+ preferred=unique(blocks)
+ if preferred:return preferred,'labelled date block'
+ # Stop before a related-events heading, even if the site has no useful CSS classes.
+ for heading in scope.find_all(['h2','h3','h4']):
+  if re.search(r'^(related|other|more|upcoming|similar) (events|posts|articles)',heading.get_text(' ',strip=True),re.I):
+   for sibling in list(heading.next_siblings):
+    if hasattr(sibling,'decompose'):sibling.decompose()
+    else:sibling.extract()
+   heading.decompose()
+ return unique(date_pairs(scope)),'main event content'
+
+def html_extract(soup,page,provider):
+ h,scope=event_scope(soup); title=h.get_text(' ',strip=True) if h else ''
+ if not title or re.fullmatch(r'events?|upcoming events|news|home|conferences|what.s on',title,re.I):return 'No specific event heading'
+ if not re.search(r'event|conference|webinar|summit|airshow|exhibition|forum|workshop|lecture|symposium|showcase',page+' '+title,re.I):return 'No event-specific signal'
+ text=scope.get_text(' ',strip=True)
+ if re.search(r'\b(event cancelled|event canceled|event postponed)\b',text,re.I):return 'Cancellation/postponement signal'
+ dates,evidence=contextual_dates(h,scope)
+ if len(dates)!=1:return 'Ambiguous or missing date ('+evidence+'): '+str(dates)
  start,end=dates[0]; date=start.strftime('%d %B %Y');key=(norm(title),date)
  if urlkey(page) in known or key in titles or key in seen:return 'Possible duplicate'
  meta=soup.find('meta',attrs={'name':'description'});desc=meta.get('content','') if meta else ''
- row=dict.fromkeys(fields,'');row.update({'Title/Name':title,'Delivered by/ Main Sponsor':'','Start Date':date,'End Date':end.strftime('%d %B %Y') if end else '', 'Event Description':desc,'Event URL':page,'Suggested Keywords':keywords(title,desc),'Research Source':page,'Review Status':'HTML candidate - manual date and event verification required'});results.append(row);seen.add(key);return 'HTML candidate extracted'
+ row=dict.fromkeys(fields,'');row.update({'Title/Name':title,'Start Date':date,'End Date':end.strftime('%d %B %Y') if end else '', 'Event Description':desc,'Event URL':page,'Suggested Keywords':keywords(title,desc),'Research Source':page,'Review Status':'HTML candidate - verify '+evidence});results.append(row);seen.add(key);return 'HTML candidate extracted: '+evidence
+
 def enrich(row):
  title=row['Title/Name']; desc=row['Event Description']; text=title+' '+desc
  rules=[('1. Exhibition',r'\b(exhibition|airshow|expo|trade show)\b'),('2. Conference',r'\b(conference|summit|symposium)\b'),('6. Lecture',r'\b(lecture|talk)\b'),('8. Training/Workshop',r'\b(workshop|training course)\b'),('7. Network',r'\bnetworking\b')]
@@ -127,21 +165,40 @@ def enrich(row):
  row['Engine Version']=VERSION; row['Commit']=COMMIT
  row['Research Provider']=row.pop('_provider','')
  return row
-providers=[r for r in read('Search By Tool.csv') if r['World Region'].strip()=='United Kingdom' and r['Home Page URL'].startswith('http')][:10]
-for r in providers:
- name=r['Search By']; home=r['Home Page URL']; pages=[home]
- visited=set()
- for page in pages:
-  if len(visited)>=16:break
-  if page in visited:continue
-  visited.add(page)
-  before=len(results)
-  try:
-   soup=fetch(page);actual=soup.final_url;extract(soup,actual,name)
-   status='OK: structured candidate' if len(results)>before else 'OK: '+html_extract(soup,actual,name)
-   if len(visited)<=4:
-    pages.extend(x for x in links(soup,actual) if x not in pages)
-  except Exception as exc:status=str(exc)
-  for row in results[before:]:row['_provider']=name
-  logs.append({'Engine Version':VERSION,'Commit':COMMIT,'Provider':name,'URL':page,'Status':status,'Candidates':len(results)-before});print(name,page,status,flush=True)
-write('candidate_events.csv',[enrich(r) for r in results],fields+['Research Source','Review Status','Confidence','Engine Version','Commit','Research Provider']);write('research_log.csv',logs,['Engine Version','Commit','Provider','URL','Status','Candidates']);print(f'{len(results)} candidates; master unchanged')
+def run():
+ global existing,fields,known,titles
+ existing=read('Database_with_Keywords.csv'); fields=list(existing[0]); known={urlkey(r['Event URL']) for r in existing if r['Event URL']}; titles={(norm(r['Title/Name']),r['Start Date']) for r in existing}
+ providers=[r for r in read('Search By Tool.csv') if r['World Region'].strip()=='United Kingdom' and r['Home Page URL'].startswith('http')][:10]
+ for r in providers:
+  name=r['Search By']; home=r['Home Page URL']; pages=[home]
+  visited=set()
+  for page in pages:
+   if len(visited)>=16:break
+   if page in visited:continue
+   visited.add(page)
+   before=len(results)
+   try:
+    soup=fetch(page);actual=soup.final_url;extract(soup,actual,name)
+    status='OK: structured candidate' if len(results)>before else 'OK: '+html_extract(soup,actual,name)
+    if len(visited)<=4:
+     pages.extend(x for x in links(soup,actual) if x not in pages)
+   except Exception as exc:status=str(exc)
+   for row in results[before:]:row['_provider']=name
+   logs.append({'Engine Version':VERSION,'Commit':COMMIT,'Provider':name,'URL':page,'Status':status,'Candidates':len(results)-before});print(name,page,status,flush=True)
+ write('candidate_events.csv',[enrich(r) for r in results],fields+['Research Source','Review Status','Confidence','Engine Version','Commit','Research Provider']);write('research_log.csv',logs,['Engine Version','Commit','Provider','URL','Status','Candidates']);print(f'{len(results)} candidates; master unchanged')
+
+def self_test():
+ global TODAY,END
+ saved=(TODAY,END); TODAY=dt.date(2026,12,2); END=dt.date(2027,12,2)
+ try:
+  for html,expected in [
+   ('<main><h1>Airshow</h1><div class="event-date">15–19 November 2027</div><aside>7 September 2027</aside><p>12 October 2027</p></main>',[(dt.date(2027,11,15),dt.date(2027,11,19))]),
+   ('<main><h1>Showcase</h1><p>18 February 2027</p><h2>Related events</h2><p>20 March 2027</p></main>',[(dt.date(2027,2,18),None)]),
+   ('<main><h1>Conference</h1><p>18 February 2027</p><p>20 March 2027</p></main>',[(dt.date(2027,2,18),None),(dt.date(2027,3,20),None)])]:
+   h,scope=event_scope(BeautifulSoup(html,'html.parser')); actual,_=contextual_dates(h,scope); assert actual==expected,(actual,expected)
+ finally:TODAY,END=saved
+ print('V0.4 regression tests passed',flush=True)
+if __name__=='__main__':
+ self_test()
+ import sys
+ if '--self-test' not in sys.argv:run()
