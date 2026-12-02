@@ -7,9 +7,9 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parent
 OUT=ROOT/'research_results'; OUT.mkdir(exist_ok=True)
 TODAY=dt.date.today(); END=TODAY+dt.timedelta(days=365)
-UA='EventIntelligenceResearch/0.6'; session=requests.Session(); session.headers['User-Agent']=UA
+UA='EventIntelligenceResearch/0.7'; session=requests.Session(); session.headers['User-Agent']=UA
 logs=[]; robots={}; seen=set(); results=[]; rejected=[]; accepted_keys=set(); accepted_urls=set(); page_cache={}
-VERSION='0.6'; COMMIT=os.getenv('GITHUB_SHA','local')
+VERSION='0.7'; COMMIT=os.getenv('GITHUB_SHA','local')
 def read(name):
  with (ROOT/name).open(encoding='utf-8-sig',newline='') as f:return list(csv.DictReader(f))
 def write(name, rows, fields):
@@ -200,7 +200,7 @@ def date_key(value):
  except (ValueError,TypeError,OverflowError):return ''
 def identity(row):return (norm(row['Title/Name']),date_key(row['Start Date']))
 def canonical(url):
- p=u.urlsplit(url);return (p.hostname.lower().removeprefix('www.') if p.hostname else '',re.sub('/+','/',p.path).rstrip('/').lower(),tuple(sorted((k,v) for k,v in u.parse_qsl(p.query) if not k.startswith('utm_') and k not in ('fbclid','gclid'))))
+ p=u.urlsplit(url);return (p.hostname.lower().removeprefix('www.') if p.hostname else '',re.sub('/+','/',p.path).rstrip('/'),tuple(sorted((k,v) for k,v in u.parse_qsl(p.query) if not k.startswith('utm_') and k not in ('fbclid','gclid'))))
 def generic_url(url):
  p=u.urlsplit(url); path=p.path.strip('/').lower()
  return (not path and not p.query) or bool(re.search(r'//',p.path)) or (not p.query and path.split('/')[-1] in ('events','event','news','calendar','whats-on','upcoming-events','conferences'))
@@ -209,10 +209,10 @@ def title_matches(a,b):
  return bool(a and b and (a==b or (min(len(a),len(b))>=12 and (a in b or b in a))))
 def validate(row,soup):
  title=row['Title/Name']; url=row['Event URL']; desc=row['Event Description']
- if GENERIC.fullmatch(title.strip()) or len(title.strip())<8:return 'Generic or missing title'
+ if GENERIC.fullmatch(title.strip()) or not title.strip():return 'Generic or missing title'
  if EXCLUDE.search(title):return 'Excluded topic'
  if not RELEVANT.search(title+' '+desc):return 'No relevance signal; manual review'
- if generic_url(url):return 'Generic or malformed event URL'
+ if generic_url(url) and u.urlsplit(url).path.strip('/'):return 'Generic or malformed event URL'
  h,scope=event_scope(soup); heading=h.get_text(' ',strip=True) if h else ''
  if not title_matches(title,heading):return 'Event title not confirmed by destination heading'
  dates,_=contextual_dates(h,scope)
@@ -226,12 +226,12 @@ def validate(row,soup):
    except (ValueError,TypeError):pass
   if not matching:return 'Destination date not confirmed'
  if row['End Date'] and date_key(row['End Date'])<date_key(row['Start Date']):return 'End date precedes start date'
- if identity(row) in accepted_keys or canonical(url) in accepted_urls:return 'Duplicate title/date or URL'
+ if identity(row) in accepted_keys:return 'Duplicate title/date'
  return ''
 def validate_batch(rows,soup,actual):
  for row in rows:
   row=enrich(row); reason=''; url=row['Event URL']
-  if GENERIC.fullmatch(row['Title/Name'].strip()) or generic_url(url) or EXCLUDE.search(row['Title/Name']) or not RELEVANT.search(row['Title/Name']+' '+row['Event Description']):
+  if GENERIC.fullmatch(row['Title/Name'].strip()) or EXCLUDE.search(row['Title/Name']) or not RELEVANT.search(row['Title/Name']+' '+row['Event Description']):
    reason=validate(row,soup)
   else:
    try:
@@ -255,36 +255,70 @@ def validate_batch(rows,soup,actual):
   else:
    accepted_keys.add(identity(row));accepted_urls.add(canonical(row['Event URL']));results.append(row)
 
+def is_uk(value):
+ return value.strip().lower() in {'united kingdom','uk','england','scotland','wales','northern ireland','great britain'}
+
+def select(rows, region, url, uk_count, other_count):
+ eligible=[r for r in rows if r.get(url,'').startswith(('http://','https://'))]
+ uk=[r for r in eligible if is_uk(r.get(region,''))]; other=[r for r in eligible if not is_uk(r.get(region,''))]
+ chosen=uk[:uk_count]+other[:other_count]
+ return chosen+[r for r in eligible if r not in chosen][:max(0,uk_count+other_count-len(chosen))]
+
 def run():
- global existing,fields,known,titles,current_provider
- existing=read('Database_with_Keywords.csv'); fields=list(existing[0]); known={urlkey(r['Event URL']) for r in existing if r['Event URL']}; titles={(norm(r['Title/Name']),r['Start Date']) for r in existing}
- accepted_keys.update(identity(r) for r in existing);accepted_urls.update(canonical(r['Event URL']) for r in existing if r['Event URL'])
- providers=[r for r in read('Search By Tool.csv') if r['World Region'].strip()=='United Kingdom' and r['Home Page URL'].startswith('http')][:50]
- coverage=[]
- for r in providers:
-  name=r['Search By']; current_provider=name; home=r['Home Page URL']; pages=[home]; first=len(logs); initial=len(results); rejected_initial=len(rejected)
-  visited=set()
+ global existing,fields,current_provider
+ existing=read('Database_with_Keywords.csv'); fields=list(existing[0]); providers=read('Search By Tool.csv'); venues=read('Search By Venue.csv')
+ accepted_keys.update(identity(r) for r in existing)
+ jobs=[]
+ for kind,rows,region,url,name,uk,other in [('Database',existing,'Country','Event URL','Title/Name',15,5),('Provider',providers,'World Region','Home Page URL','Search By',40,10),('Venue',venues,'Country','Home Page URL','Name',12,3)]:
+  jobs.extend((kind,r,region,url,name) for r in select(rows,region,url,uk,other))
+ jobs.sort(key=lambda j:not is_uk(j[1].get(j[2],'')))
+ coverage=[]; updates=[]; orgs=[]; places=[]; observations=[]
+ for kind,r,region,urlcol,namecol in jobs:
+  name=r[namecol]; current_provider=name; home=r[urlcol]; pages=[home]; first=len(logs); initial=len(results); ri=len(rejected); visited=set(); limit=3 if kind=='Database' else 12
   for page in pages:
-   if len(visited)>=16:break
+   if len(visited)>=limit:break
    if page in visited:continue
-   visited.add(page)
-   before=len(results); rejected_before=len(rejected)
+   visited.add(page); before=len(results); soup=None; actual=page
    try:
     soup=fetch(page);actual=soup.final_url;extract(soup,actual,name)
     status='OK: structured candidate' if len(results)>before else 'OK: '+html_extract(soup,actual,name)
-    if len(visited)<=4:
-     pages.extend(x for x in links(soup,actual) if x not in pages)
-    if len(visited)==1:
-     extra=sitemap_links(actual); pages[5:5]=[x for x in extra if x not in pages]
+    if kind!='Database' and len(visited)<=3:pages.extend(x for x in links(soup,actual) if x not in pages)
+    if kind!='Database' and len(visited)==1:pages[4:4]=[x for x in sitemap_links(actual) if x not in pages]
+    for tag in soup.find_all('script',type='application/ld+json'):
+     try: events=list(nodes(json.loads(tag.string or tag.get_text())))
+     except (ValueError,TypeError):continue
+     for e in events:
+      title=clean(e.get('name')); start=date_key(e.get('startDate')); event_status=str(e.get('eventStatus',''))
+      if kind=='Database' and title_matches(title,name):
+       if start!=date_key(r['Start Date']) or event_status.endswith(('EventCancelled','EventPostponed')):
+        updates.append({'Event ID':r['Event ID'],'Title':name,'Old date':r['Start Date'],'Observed date':start,'Observed status':event_status,'Evidence URL':actual,'Decision':'Needs review: change or new edition'})
+      if not start or not TODAY.isoformat()<=start<=END.isoformat() or not RELEVANT.search(title+' '+clean(e.get('description'))):continue
+      for key,target,known_rows,known_col in [('organizer',orgs,providers,'Search By'),('location',places,venues,'Name')]:
+       values=e.get(key,[]); values=values if isinstance(values,list) else [values]
+       for v in values:
+        if not isinstance(v,dict) or not v.get('name'):continue
+        n=clean(v['name']); raw=v.get('url',''); link=u.urljoin(actual,raw) if isinstance(raw,str) and raw else ''
+        if norm(n) not in {norm(x[known_col]) for x in known_rows} and not any(norm(x['Name'])==norm(n) for x in target):target.append({'Name':n,'Suggested URL':link,'Evidence URL':actual,'Event':title,'Decision':'Needs review'})
    except Exception as exc:status=str(exc)
    batch=results[before:];del results[before:]
    for row in batch:row['_provider']=name
-   validate_batch(batch,soup if batch else None,actual if batch else page)
-   logs.append({'Engine Version':VERSION,'Commit':COMMIT,'Provider':name,'URL':page,'Status':status,'Candidates':len(results)-before});print(name,page,status,flush=True)
-  checks=logs[first:]; coverage.append({'Provider':name,'Homepage':home,'Checks':len(checks),'Successful checks':sum(x['Status'].startswith('OK:') for x in checks),'Candidates':len(results)-initial,'Rejected':len(rejected)-rejected_initial})
- write('provider_coverage.csv',coverage,['Provider','Homepage','Checks','Successful checks','Candidates','Rejected'])
- output_fields=fields+['Research Source','Review Status','Confidence','Engine Version','Commit','Research Provider','Validation Reason']
- write('candidate_events.csv',results,output_fields);write('rejected_candidates.csv',rejected,output_fields);write('research_log.csv',logs,['Engine Version','Commit','Provider','URL','Status','Candidates']);print(f'{len(results)} candidates; master unchanged')
+   validate_batch(batch,soup,actual)
+   for row in results[before:]+rejected[ri:]:row.setdefault('Source Type',kind)
+   logs.append({'Engine Version':VERSION,'Commit':COMMIT,'Provider':name,'URL':page,'Status':status,'Candidates':len(results)-before});print(kind,name,page,status,flush=True)
+  checks=logs[first:]; coverage.append({'Source Type':kind,'Name':name,'Geography':r.get(region,''),'URL':home,'Checks':len(checks),'Successful checks':sum(x['Status'].startswith('OK:') for x in checks),'Candidates':len(results)-initial})
+ for row in results:row['Review Status']='Verified signals - pilot only'
+ pending=[]; invalid=[]
+ for row in rejected:
+  reason=row['Validation Reason']; hard=reason in ('Excluded topic','Duplicate title/date')
+  row['Review Status']='Rejected' if hard else 'Needs review'; (invalid if hard else pending).append(row)
+ output_fields=fields+['Research Source','Review Status','Confidence','Engine Version','Commit','Research Provider','Validation Reason','Source Type']
+ for filename,rows in [('candidate_events.csv',results),('pending_review.csv',pending),('rejected_candidates.csv',invalid)]:write(filename,rows,output_fields)
+ for filename,rows in [('candidate_providers.csv',orgs),('candidate_venues.csv',places)]:write(filename,rows,['Name','Suggested URL','Evidence URL','Event','Decision'])
+ write('proposed_event_updates.csv',updates,['Event ID','Title','Old date','Observed date','Observed status','Evidence URL','Decision'])
+ write('research_coverage.csv',coverage,['Source Type','Name','Geography','URL','Checks','Successful checks','Candidates'])
+ write('research_log.csv',logs,['Engine Version','Commit','Provider','URL','Status','Candidates'])
+ (OUT/'research_summary.json').write_text(json.dumps({'version':VERSION,'selected':len(jobs),'attempted':len(coverage),'by_source':dict(Counter(x['Source Type'] for x in coverage)),'verified_signals':len(results),'needs_review':len(pending),'rejected':len(invalid),'providers':len(orgs),'venues':len(places),'proposed_updates':len(updates)},indent=2))
+ print('Pilot complete; master unchanged')
 
 def self_test():
  global TODAY,END
@@ -304,7 +338,10 @@ def self_test():
  assert date_key('02 December 2026')==date_key('2026-12-02')
  assert EXCLUDE.search('Applying to university through UCAS')
  assert RELEVANT.search('Quantum technology conference')
- print('V0.6 regression tests passed',flush=True)
+ assert is_uk('Northern Ireland')
+ assert not is_uk('Europe')
+ assert len(select([{'r':'UK','u':'https://a'},{'r':'Europe','u':'https://b'}],'r','u',1,1))==2
+ print('V0.7 regression tests passed',flush=True)
 if __name__=='__main__':
  self_test()
  import sys
