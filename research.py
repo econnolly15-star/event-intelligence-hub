@@ -1,5 +1,7 @@
 import os, csv, json, re, datetime as dt, urllib.parse as u, urllib.robotparser as rp, time
 from collections import Counter
+from difflib import SequenceMatcher
+import hashlib
 import requests
 from bs4 import BeautifulSoup
 from dateutil.parser import isoparse
@@ -7,9 +9,9 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parent
 OUT=ROOT/'research_results'; OUT.mkdir(exist_ok=True)
 TODAY=dt.date.today(); END=TODAY+dt.timedelta(days=365)
-UA='EventIntelligenceResearch/0.7'; session=requests.Session(); session.headers['User-Agent']=UA
+UA='EventIntelligenceResearch/0.8'; session=requests.Session(); session.headers['User-Agent']=UA
 logs=[]; robots={}; seen=set(); results=[]; rejected=[]; accepted_keys=set(); accepted_urls=set(); page_cache={}
-VERSION='0.7'; COMMIT=os.getenv('GITHUB_SHA','local')
+VERSION='0.8'; COMMIT=os.getenv('GITHUB_SHA','local')
 def read(name):
  with (ROOT/name).open(encoding='utf-8-sig',newline='') as f:return list(csv.DictReader(f))
 def write(name, rows, fields):
@@ -207,6 +209,37 @@ def generic_url(url):
 def title_matches(a,b):
  a,b=norm(a),norm(b)
  return bool(a and b and (a==b or (min(len(a),len(b))>=12 and (a in b or b in a))))
+def structured_events(soup):
+ for tag in soup.find_all('script',type='application/ld+json'):
+  try: yield from nodes(json.loads(tag.string or tag.get_text()))
+  except (ValueError,TypeError): continue
+
+def event_tokens(title):
+ return set(re.findall(r'[a-z0-9]+',title.lower().replace('&',' and ')))-{'the','official','uk','government','global','event','and'}
+
+def similar_event(a,b):
+ x,y=event_tokens(a),event_tokens(b)
+ return bool(x and y and (x==y or (len(x&y)>=2 and len(x&y)/len(x|y)>=0.8)))
+
+def monitor(r,soup,actual):
+ name=r['Title/Name']; old=date_key(r['Start Date']); output=[]
+ for e in structured_events(soup):
+  title=clean(e.get('name')); start=date_key(e.get('startDate')); status=str(e.get('eventStatus','')).split('/')[-1]
+  if not (title_matches(title,name) or similar_event(title,name)):continue
+  loc=e.get('location'); addr=loc.get('address',{}) if isinstance(loc,dict) else {}; addr=addr if isinstance(addr,dict) else {}
+  city=clean(addr.get('addressLocality')); end=date_key(e.get('endDate')); oldend=date_key(r.get('End Date'))
+  changed=(start and start!=old) or (end and end!=oldend) or (city and city.casefold()!=r.get('City','').casefold()) or status in ('EventCancelled','EventPostponed','EventRescheduled')
+  if changed:
+   decision='Needs review: possible new edition' if start and old and start[:4]!=old[:4] else 'Needs review: possible existing event change'
+   output.append({'Event ID':r['Event ID'],'Title':name,'Old date':r['Start Date'],'Observed date':start,'Observed status':status,'Evidence URL':actual,'Decision':decision,'Observed end date':end,'Observed city':city,'Evidence type':'Matching structured event'})
+ if not output:
+  h,scope=event_scope(soup)
+  if h and title_matches(name,h.get_text(' ',strip=True)):
+   text=scope.get_text(' ',strip=True)[:1500]
+   m=re.search(r'\b(?:this event (?:has been|is) |event )(cancelled|canceled|postponed|rescheduled)\b',text,re.I)
+   if m:output.append({'Event ID':r['Event ID'],'Title':name,'Old date':r['Start Date'],'Observed date':'','Observed status':m[1],'Evidence URL':actual,'Decision':'Needs review: status signal','Observed end date':'','Observed city':'','Evidence type':'Matching heading and status text'})
+ return output
+
 def validate(row,soup):
  title=row['Title/Name']; url=row['Event URL']; desc=row['Event Description']
  if GENERIC.fullmatch(title.strip()) or not title.strip():return 'Generic or missing title'
@@ -215,7 +248,10 @@ def validate(row,soup):
  if generic_url(url) and u.urlsplit(url).path.strip('/'):return 'Generic or malformed event URL'
  h,scope=event_scope(soup); heading=h.get_text(' ',strip=True) if h else ''
  if not title_matches(title,heading):return 'Event title not confirmed by destination heading'
- dates,_=contextual_dates(h,scope)
+ dates,evidence=contextual_dates(h,scope)
+ matching=[e for e in structured_events(soup) if title_matches(title,clean(e.get('name'))) and date_key(e.get('startDate'))==date_key(row['Start Date'])]
+ if not matching and (evidence!='labelled date block' or len(dates)!=1):return 'Date lacks event-specific evidence'
+ if not matching and generic_url(url):return 'Homepage or listing requires structured event evidence'
  if dates and date_key(row['Start Date']) not in {d.isoformat() for d,e in dates}:return 'Destination date conflict'
  if not dates:
   matching=False
@@ -227,6 +263,10 @@ def validate(row,soup):
   if not matching:return 'Destination date not confirmed'
  if row['End Date'] and date_key(row['End Date'])<date_key(row['Start Date']):return 'End date precedes start date'
  if identity(row) in accepted_keys:return 'Duplicate title/date'
+ for prior in existing+results:
+  if similar_event(title,prior['Title/Name']) and date_key(prior['Start Date']) and date_key(row['Start Date']):
+   if abs((dt.date.fromisoformat(date_key(prior['Start Date']))-dt.date.fromisoformat(date_key(row['Start Date']))).days)<=7:return 'Possible cross-source duplicate or date conflict'
+  if canonical(url)==canonical(prior['Event URL']) and date_key(prior['Start Date'])==date_key(row['Start Date']):return 'Possible cross-source duplicate or date conflict'
  return ''
 def validate_batch(rows,soup,actual):
  for row in rows:
@@ -265,6 +305,8 @@ def select(rows, region, url, uk_count, other_count):
  return chosen+[r for r in eligible if r not in chosen][:max(0,uk_count+other_count-len(chosen))]
 
 def run():
+ master_names=['Database_with_Keywords.csv','Search By Tool.csv','Search By Venue.csv']
+ hashes={n:hashlib.sha256((ROOT/n).read_bytes()).hexdigest() for n in master_names}
  global existing,fields,current_provider
  existing=read('Database_with_Keywords.csv'); fields=list(existing[0]); providers=read('Search By Tool.csv'); venues=read('Search By Venue.csv')
  accepted_keys.update(identity(r) for r in existing)
@@ -281,6 +323,7 @@ def run():
    visited.add(page); before=len(results); soup=None; actual=page
    try:
     soup=fetch(page);actual=soup.final_url;extract(soup,actual,name)
+    if kind=='Database':updates.extend(monitor(r,soup,actual))
     status='OK: structured candidate' if len(results)>before else 'OK: '+html_extract(soup,actual,name)
     if kind!='Database' and len(visited)<=3:pages.extend(x for x in links(soup,actual) if x not in pages)
     if kind!='Database' and len(visited)==1:pages[4:4]=[x for x in sitemap_links(actual) if x not in pages]
@@ -289,15 +332,15 @@ def run():
      except (ValueError,TypeError):continue
      for e in events:
       title=clean(e.get('name')); start=date_key(e.get('startDate')); event_status=str(e.get('eventStatus',''))
-      if kind=='Database' and title_matches(title,name):
-       if start!=date_key(r['Start Date']) or event_status.endswith(('EventCancelled','EventPostponed')):
-        updates.append({'Event ID':r['Event ID'],'Title':name,'Old date':r['Start Date'],'Observed date':start,'Observed status':event_status,'Evidence URL':actual,'Decision':'Needs review: change or new edition'})
+      # Existing-event monitoring is handled once per page.
       if not start or not TODAY.isoformat()<=start<=END.isoformat() or not RELEVANT.search(title+' '+clean(e.get('description'))):continue
       for key,target,known_rows,known_col in [('organizer',orgs,providers,'Search By'),('location',places,venues,'Name')]:
        values=e.get(key,[]); values=values if isinstance(values,list) else [values]
        for v in values:
         if not isinstance(v,dict) or not v.get('name'):continue
-        n=clean(v['name']); raw=v.get('url',''); link=u.urljoin(actual,raw) if isinstance(raw,str) and raw else ''
+        n=clean(v['name']);
+        if key=='location' and (str(v.get('@type','')).endswith('VirtualLocation') or re.search(r'^(online|virtual|zoom|teams|webinar)$|\b(room|suite)\b',n,re.I)):continue
+        raw=v.get('url',''); link=u.urljoin(actual,raw) if isinstance(raw,str) and raw else ''
         if norm(n) not in {norm(x[known_col]) for x in known_rows} and not any(norm(x['Name'])==norm(n) for x in target):target.append({'Name':n,'Suggested URL':link,'Evidence URL':actual,'Event':title,'Decision':'Needs review'})
    except Exception as exc:status=str(exc)
    batch=results[before:];del results[before:]
@@ -314,11 +357,12 @@ def run():
  output_fields=fields+['Research Source','Review Status','Confidence','Engine Version','Commit','Research Provider','Validation Reason','Source Type']
  for filename,rows in [('candidate_events.csv',results),('pending_review.csv',pending),('rejected_candidates.csv',invalid)]:write(filename,rows,output_fields)
  for filename,rows in [('candidate_providers.csv',orgs),('candidate_venues.csv',places)]:write(filename,rows,['Name','Suggested URL','Evidence URL','Event','Decision'])
- write('proposed_event_updates.csv',updates,['Event ID','Title','Old date','Observed date','Observed status','Evidence URL','Decision'])
+ write('proposed_event_updates.csv',updates,['Event ID','Title','Old date','Observed date','Observed status','Evidence URL','Decision','Observed end date','Observed city','Evidence type'])
  write('research_coverage.csv',coverage,['Source Type','Name','Geography','URL','Checks','Successful checks','Candidates'])
  write('research_log.csv',logs,['Engine Version','Commit','Provider','URL','Status','Candidates'])
  (OUT/'research_summary.json').write_text(json.dumps({'version':VERSION,'selected':len(jobs),'attempted':len(coverage),'by_source':dict(Counter(x['Source Type'] for x in coverage)),'verified_signals':len(results),'needs_review':len(pending),'rejected':len(invalid),'providers':len(orgs),'venues':len(places),'proposed_updates':len(updates)},indent=2))
- print('Pilot complete; master unchanged')
+ assert all(hashlib.sha256((ROOT/n).read_bytes()).hexdigest()==h for n,h in hashes.items()), 'Master file changed'
+ print('Pilot complete; master hashes unchanged')
 
 def self_test():
  global TODAY,END
@@ -341,7 +385,9 @@ def self_test():
  assert is_uk('Northern Ireland')
  assert not is_uk('Europe')
  assert len(select([{'r':'UK','u':'https://a'},{'r':'Europe','u':'https://b'}],'r','u',1,1))==2
- print('V0.7 regression tests passed',flush=True)
+ assert similar_event('Security & Policing 2027','Security and Policing 2027')
+ assert not similar_event('Quantum conference','Food exhibition')
+ print('V0.8 regression tests passed',flush=True)
 if __name__=='__main__':
  self_test()
  import sys
