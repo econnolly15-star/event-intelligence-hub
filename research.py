@@ -1,4 +1,4 @@
-import csv, json, re, datetime as dt, urllib.parse as u, urllib.robotparser as rp, time
+import os, csv, json, re, datetime as dt, urllib.parse as u, urllib.robotparser as rp, time
 from collections import Counter
 import requests
 from bs4 import BeautifulSoup
@@ -7,8 +7,9 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parent
 OUT=ROOT/'research_results'; OUT.mkdir(exist_ok=True)
 TODAY=dt.date.today(); END=TODAY+dt.timedelta(days=365)
-UA='EventIntelligenceResearch/0.2'; session=requests.Session(); session.headers['User-Agent']=UA
+UA='EventIntelligenceResearch/0.3'; session=requests.Session(); session.headers['User-Agent']=UA
 logs=[]; robots={}; seen=set(); results=[]
+VERSION='0.3'; COMMIT=os.getenv('GITHUB_SHA','local')
 def read(name):
  with (ROOT/name).open(encoding='utf-8-sig',newline='') as f:return list(csv.DictReader(f))
 def write(name, rows, fields):
@@ -38,7 +39,7 @@ def nodes(x):
   for v in x:yield from nodes(v)
 def clean(x):return BeautifulSoup(str(x or ''),'html.parser').get_text(' ',strip=True)
 def keywords(title,desc):
- stop=set('about after before their there which where event events conference annual summit this that with from will have your more into through including between other also join learn information register registration online world international'.split())
+ stop=set('showcases showcase partnership partnerships cutting-edge future industry programme participants digital catapult join about after before their there which where event events conference annual summit this that with from will have your more into through including between other also join learn information register registration online world international'.split())
  words=re.findall(r'\b[A-Za-z][A-Za-z-]{3,}\b',title+' '+title+' '+desc)
  c=Counter(w.lower() for w in words if w.lower() not in stop);return '; '.join(w.title() for w,n in c.most_common(6))
 def norm(s):return re.sub(r'\W+','',s.lower())
@@ -66,14 +67,15 @@ def extract(soup,page,provider):
    try:end=isoparse(e['endDate']).date().strftime('%d %B %Y')
    except (KeyError,ValueError,TypeError):pass
    loc=e.get('location');loc=loc if isinstance(loc,dict) else {}; addr=loc.get('address');addr=addr if isinstance(addr,dict) else {}; country=addr.get('addressCountry','');country=country.get('name','') if isinstance(country,dict) else country
-   desc=clean(e.get('description')); org=e.get('organizer');org=org if isinstance(org,dict) else {}; row=dict.fromkeys(fields,'');row.update({'Title/Name':title,'Delivered by/ Main Sponsor':clean(org.get('name') or provider),'Start Date':date,'End Date':end,'Event Description':desc,'Country':country,'City':addr.get('addressLocality',''),'Event URL':url,'Suggested Keywords':keywords(title,desc),'Research Source':page,'Review Status':'Unverified candidate'});results.append(row);seen.add(key)
+   desc=clean(e.get('description')); org=e.get('organizer');org=org if isinstance(org,dict) else {}; row=dict.fromkeys(fields,'');row.update({'Title/Name':title,'Delivered by/ Main Sponsor':clean(org.get('name')),'Start Date':date,'End Date':end,'Event Description':desc,'Country':country,'City':addr.get('addressLocality',''),'Event URL':url,'Suggested Keywords':keywords(title,desc),'Research Source':page,'Review Status':'Unverified candidate'});results.append(row);seen.add(key)
 def links(soup,page):
  found={}
  for a in soup.find_all('a',href=True):
-  url=u.urljoin(page,a['href']).split('#')[0];p=u.urlsplit(url)
+  base=soup.find('base',href=True); base_url=u.urljoin(page,base['href']) if base else page
+  url=u.urljoin(base_url,a['href']).split('#')[0];p=u.urlsplit(url)
   if p.scheme not in ('http','https') or p.netloc!=u.urlsplit(page).netloc or url==page:continue
   text=(a.get_text(' ',strip=True)+' '+p.path).lower()
-  if re.search(r'sponsor|gallery|privacy|login|contact|register|ticket|exhibit|past-events|\.(pdf|jpg|png)$',text):continue
+  if re.search(r'sponsorship|gallery|privacy|login|contact|register|ticket|exhibitor|past-events|event-wrap|post-event-report|\.(pdf|jpg|png)$',text):continue
   score=3 if re.search(r'/(events?|conferences?|webinars?)/[^/]+',p.path) else 2 if re.search(r'events?|conferences?|webinars?|what.s.on',text) else 1 if re.search(r'newsroom|news',text) else 0
   if score:found[url]=score
  return sorted(found,key=lambda x:-found[x])[:12]
@@ -87,17 +89,44 @@ def html_extract(soup,page,provider):
  text=main.get_text(' ',strip=True)
  if re.search(r'\b(event cancelled|event canceled|event postponed)\b',text,re.I):return 'Cancellation/postponement signal'
  dates=[]
+ for t in main.find_all('time',datetime=True):
+  try:
+   d=isoparse(t['datetime']).date()
+   if TODAY<=d<=END:dates.append((d,None))
+  except (ValueError,TypeError):pass
  for m in DATE.finditer(text[:12000]):
   try:
    from dateutil.parser import parse
    start=parse(f'{m[1]} {m[3]} {m[4]}').date(); end=parse(f'{m[2]} {m[3]} {m[4]}').date() if m[2] else None
    if TODAY<=start<=END and (not end or end>=start):dates.append((start,end))
   except ValueError:pass
- if len(set(dates))!=1:return 'No unique explicit future date/range'
+ for m in re.finditer(r'\b('+MONTH+r')\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s*[-–—]\s*(\d{1,2}))?,?\s+(20\d{2})\b',text[:12000],re.I):
+  try:
+   from dateutil.parser import parse
+   d=parse(f'{m[2]} {m[1]} {m[4]}').date(); e=parse(f'{m[3]} {m[1]} {m[4]}').date() if m[3] else None
+   if TODAY<=d<=END and (not e or e>=d):dates.append((d,e))
+  except ValueError:pass
+ dates=list(set(dates)); dates=[(d,e) for d,e in dates if e or not any(a==d and b for a,b in dates)]
+ if len(dates)!=1:return 'No unique explicit future date/range: '+str(sorted(str(x) for x in dates))
  start,end=dates[0]; date=start.strftime('%d %B %Y');key=(norm(title),date)
  if urlkey(page) in known or key in titles or key in seen:return 'Possible duplicate'
  meta=soup.find('meta',attrs={'name':'description'});desc=meta.get('content','') if meta else ''
- row=dict.fromkeys(fields,'');row.update({'Title/Name':title,'Delivered by/ Main Sponsor':provider,'Start Date':date,'End Date':end.strftime('%d %B %Y') if end else '', 'Event Description':desc,'Event URL':page,'Suggested Keywords':keywords(title,desc),'Research Source':page,'Review Status':'HTML candidate - manual date and event verification required'});results.append(row);seen.add(key);return 'HTML candidate extracted'
+ row=dict.fromkeys(fields,'');row.update({'Title/Name':title,'Delivered by/ Main Sponsor':'','Start Date':date,'End Date':end.strftime('%d %B %Y') if end else '', 'Event Description':desc,'Event URL':page,'Suggested Keywords':keywords(title,desc),'Research Source':page,'Review Status':'HTML candidate - manual date and event verification required'});results.append(row);seen.add(key);return 'HTML candidate extracted'
+def enrich(row):
+ title=row['Title/Name']; desc=row['Event Description']; text=title+' '+desc
+ rules=[('1. Exhibition',r'\b(exhibition|airshow|expo|trade show)\b'),('2. Conference',r'\b(conference|summit|symposium)\b'),('6. Lecture',r'\b(lecture|talk)\b'),('8. Training/Workshop',r'\b(workshop|training course)\b'),('7. Network',r'\bnetworking\b')]
+ if not row['Event Category']:
+  row['Event Category']=next((c for c,pattern in rules if re.search(pattern,title,re.I)),'')
+ if not row['Delivery Type']:
+  row['Delivery Type']='Hybrid' if re.search(r'\bhybrid event\b',text,re.I) else 'Virtual - Online' if re.search(r'\b(webinar|online event|virtual event)\b',text,re.I) else ''
+ # Only explicit location phrases; never infer from provider region.
+ for city,country in [('London','United Kingdom'),('Dubai','United Arab Emirates'),('Manchester','United Kingdom'),('Birmingham','United Kingdom'),('Edinburgh','United Kingdom')]:
+  if not row['City'] and re.search(r'\b(?:in|at)\s+(?:[^,.]{0,45}\s+in\s+)?'+city+r'\b',desc,re.I):
+   row['City']=city; row['Country']=row['Country'] or country
+ row['Confidence']='Medium' if row['Review Status'].startswith('HTML') else 'Higher (structured data)'
+ row['Engine Version']=VERSION; row['Commit']=COMMIT
+ row['Research Provider']=row.pop('_provider','')
+ return row
 providers=[r for r in read('Search By Tool.csv') if r['World Region'].strip()=='United Kingdom' and r['Home Page URL'].startswith('http')][:10]
 for r in providers:
  name=r['Search By']; home=r['Home Page URL']; pages=[home]
@@ -113,5 +142,6 @@ for r in providers:
    if len(visited)<=4:
     pages.extend(x for x in links(soup,actual) if x not in pages)
   except Exception as exc:status=str(exc)
-  logs.append({'Provider':name,'URL':page,'Status':status,'Candidates':len(results)-before});print(name,page,status,flush=True)
-write('candidate_events.csv',results,fields+['Research Source','Review Status']);write('research_log.csv',logs,['Provider','URL','Status','Candidates']);print(f'{len(results)} candidates; master unchanged')
+  for row in results[before:]:row['_provider']=name
+  logs.append({'Engine Version':VERSION,'Commit':COMMIT,'Provider':name,'URL':page,'Status':status,'Candidates':len(results)-before});print(name,page,status,flush=True)
+write('candidate_events.csv',[enrich(r) for r in results],fields+['Research Source','Review Status','Confidence','Engine Version','Commit','Research Provider']);write('research_log.csv',logs,['Engine Version','Commit','Provider','URL','Status','Candidates']);print(f'{len(results)} candidates; master unchanged')
