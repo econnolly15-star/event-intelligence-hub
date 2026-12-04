@@ -10,16 +10,49 @@ on:
         options: [pilot, full]
         default: pilot
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: event-intelligence-research
   cancel-in-progress: false
 jobs:
-  research:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    outputs:
+      uk: ${{ steps.plan.outputs.uk }}
+      other: ${{ steps.plan.outputs.other }}
+      total: ${{ steps.plan.outputs.total }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests beautifulsoup4 python-dateutil
+      - id: plan
+        env:
+          SCOPE: ${{ github.event_name == 'schedule' && 'full' || inputs.scope || 'pilot' }}
+        run: |
+          if [ "$SCOPE" = pilot ]; then
+            echo 'uk=[{"start":0,"count":85}]' >> "$GITHUB_OUTPUT"
+            echo 'other=[]' >> "$GITHUB_OUTPUT"
+            echo 'total=85' >> "$GITHUB_OUTPUT"
+          else
+            python research.py --plan > plan.json
+            python -c 'import json; p=json.load(open("plan.json")); print("\n".join(k+"="+json.dumps(v,separators=(",",":")) for k,v in p.items()))' >> "$GITHUB_OUTPUT"
+          fi
+  uk:
+    needs: plan
+    if: needs.plan.outputs.uk != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        batch: ${{ fromJSON(needs.plan.outputs.uk) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
     env:
       RESEARCH_SCOPE: ${{ github.event_name == 'schedule' && 'full' || inputs.scope || 'pilot' }}
+      BATCH_START: ${{ matrix.batch.start }}
+      BATCH_COUNT: ${{ matrix.batch.count }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -28,17 +61,76 @@ jobs:
       - run: pip install requests beautifulsoup4 python-dateutil
       - run: python research.py
       - uses: actions/upload-artifact@v4
-        if: always()
+        with:
+          name: batch-${{ matrix.batch.start }}
+          path: research_results/
+          overwrite: true
+          retention-days: 30
+  international:
+    needs: [plan, uk]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.uk.result == 'success' || needs.uk.result == 'skipped') && needs.plan.outputs.other != '[]' }}
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        batch: ${{ fromJSON(needs.plan.outputs.other) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      RESEARCH_SCOPE: full
+      BATCH_START: ${{ matrix.batch.start }}
+      BATCH_COUNT: ${{ matrix.batch.count }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests beautifulsoup4 python-dateutil
+      - run: python research.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: batch-${{ matrix.batch.start }}
+          path: research_results/
+          overwrite: true
+          retention-days: 30
+  report:
+    needs: [plan, uk, international]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.uk.result == 'success' || needs.uk.result == 'skipped') && (needs.international.result == 'success' || needs.international.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: batch-*
+          path: batches
+      - name: Consolidate coverage report
+        env:
+          TOTAL: ${{ needs.plan.outputs.total }}
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, collections
+          reports=[json.loads(p.read_text()) for p in pathlib.Path('batches').glob('*/research_summary.json')]
+          assert reports and all(r['master_hashes_unchanged'] for r in reports)
+          covered=[i for r in reports for i in range(r['batch_start'],r['batch_start']+r['attempted'])]
+          assert sorted(covered)==list(range(int(os.environ['TOTAL']))), 'Incomplete or overlapping batches'
+          counts=collections.Counter()
+          for r in reports: counts.update(r['by_source'])
+          s=dict(version='0.12',completed_at=max(r['completed_at'] for r in reports),scope=reports[0]['scope'],attempted=len(covered),selected=len(covered),by_source=dict(counts),successful_records=sum(r['successful_records'] for r in reports),master_hashes_unchanged=True,publication_status='staged per batch; not merged',batch_count=len(reports))
+          pathlib.Path('research_summary.json').write_text(json.dumps(s,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
         with:
           name: event-research-results
-          path: research_results/
-          retention-days: 30
-      - name: Publish research timestamp only
-        if: success()
+          path: |
+            batches/
+            research_summary.json
+          overwrite: true
+      - name: Publish research summary only
         run: |
-          cp research_results/research_summary.json research_summary.json
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add research_summary.json
-          git diff --cached --quiet || git commit -m 'Publish research summary'
+          git diff --cached --quiet || git commit -m 'Publish research summary V0.12'
           git push
