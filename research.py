@@ -9,9 +9,9 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parent
 OUT=ROOT/'research_results'; OUT.mkdir(exist_ok=True)
 TODAY=dt.date.today(); END=TODAY+dt.timedelta(days=365)
-UA='EventIntelligenceResearch/0.9'; session=requests.Session(); session.headers['User-Agent']=UA
+UA='EventIntelligenceResearch/0.10'; session=requests.Session(); session.headers['User-Agent']=UA
 logs=[]; robots={}; seen=set(); results=[]; rejected=[]; accepted_keys=set(); accepted_urls=set(); page_cache={}
-VERSION='0.9'; COMMIT=os.getenv('GITHUB_SHA','local')
+VERSION='0.10'; COMMIT=os.getenv('GITHUB_SHA','local')
 def read(name):
  with (ROOT/name).open(encoding='utf-8-sig',newline='') as f:return list(csv.DictReader(f))
 def write(name, rows, fields):
@@ -167,7 +167,7 @@ def enrich(row):
    row['City']=city; row['Country']=row['Country'] or country
  row['Confidence']='Pending validation'
  row['Engine Version']=VERSION; row['Commit']=COMMIT
- row['Research Provider']=row.pop('_provider','')
+ row['Research Provider']=row.pop('_provider',row.get('Research Provider',''))
  return row
 def sitemap_links(home):
  origin=u.urlsplit(home); root=f'{origin.scheme}://{origin.netloc}'
@@ -250,12 +250,12 @@ def validate(row,soup):
  def finish(reason):
   row['Validation Score']=sum(score);row['Score Breakdown']='/'.join(map(str,score));return reason
  if not title.strip() or GENERIC.fullmatch(title.strip()):return finish('Generic or missing title')
- if EXCLUDE.search(title):return finish('Excluded topic')
+ if EXCLUDE.search(title) or re.search(r'\b(concert|musical|tribute band|food festival|fancyfaire|world travel market|specialty food|lord of the rings)\b',title,re.I):return finish('Excluded topic')
  if not soup:return finish('Destination unavailable')
  h,scope=event_scope(soup); heading=h.get_text(' ',strip=True) if h else ''
  text=scope.get_text(' ',strip=True)[:6000] if scope else ''
- combined=title+' '+desc+' '+text
- score[0]=30 if STRONG.search(title+' '+desc) else 24 if RELEVANT.search(title+' '+desc) else 18 if STRONG.search(text) else 10 if RELEVANT.search(text) else 0
+ combined=title+' '+desc
+ score[0]=30 if STRONG.search(title+' '+desc) else 24 if RELEVANT.search(title+' '+desc) else 0
  start=date_key(row['Start Date']); matched=[e for e in structured_events(soup) if title_matches(title,clean(e.get('name')))]
  matching=[e for e in matched if date_key(e.get('startDate'))==start]
  dates,evidence=contextual_dates(h,scope) if h and scope else ([], '')
@@ -269,9 +269,9 @@ def validate(row,soup):
  if not start or not score[1]:return finish('Date lacks event-specific evidence')
  if matched and any(date_key(e.get('startDate')) not in ('',start) for e in matched):return finish('Destination date conflict')
  if matching and evidence=='labelled date block' and dates and start not in {d.isoformat() for d,e in dates}:return finish('Destination date conflict')
- if not score[0]:return finish('No relevance signal; manual review')
+ if score[0]<15:return finish('Insufficient event-specific relevance')
  if not score[2] or not score[4]:return finish('Event identity or authenticity uncertain')
- if generic_url(url) and u.urlsplit(url).path.strip('/'):return finish('Generic or malformed event URL')
+ if generic_url(url) and (u.urlsplit(url).path.strip('/') or not matching):return finish('Generic or malformed event URL')
  if any(str(e.get('eventStatus','')).endswith(('EventCancelled','EventPostponed')) for e in matching):return finish('Cancelled or postponed event; review')
  if row['End Date'] and date_key(row['End Date'])<start:return finish('End date precedes start date')
  if identity(row) in accepted_keys:return finish('Duplicate title/date')
@@ -316,6 +316,22 @@ def select(rows, region, url, uk_count, other_count):
  uk=[r for r in eligible if is_uk(r.get(region,''))]; other=[r for r in eligible if not is_uk(r.get(region,''))]
  chosen=uk[:uk_count]+other[:other_count]
  return chosen+[r for r in eligible if r not in chosen][:max(0,uk_count+other_count-len(chosen))]
+
+def stage(master_names, results, updates, orgs, places):
+ staged=OUT/'staged'; staged.mkdir(exist_ok=True)
+ changes=[]; rows=read(master_names[0]); used={r['Event ID'] for r in rows}; seq=max([int(x[4:]) for x in used if re.fullmatch(r'EVT-\d+',x)]+[0]); keys={identity(r) for r in rows}
+ for r in results:
+  if identity(r) in keys or int(r['Validation Score'])<75 or int(r['Score Breakdown'].split('/')[0])<15:continue
+  seq+=1; new={k:r.get(k,'') for k in fields}; new['Event ID']=f'EVT-{seq:04d}'; new['Date Added']=TODAY.strftime('%d %B %Y'); rows.append(new); keys.add(identity(new)); changes.append({'Database':master_names[0],'Action':'Proposed addition','Record':new['Event ID'],'Name':new['Title/Name'],'Evidence':new['Event URL']})
+ for name,records in [(master_names[0],rows),(master_names[1],read(master_names[1])),(master_names[2],read(master_names[2]))]:
+  original=read(name); assert records[:len(original)]==original
+  with (staged/name).open('w',encoding='utf-8-sig',newline='') as f:
+   w=csv.DictWriter(f,fieldnames=list(original[0]));w.writeheader();w.writerows(records)
+ for r in updates:changes.append({'Database':master_names[0],'Action':'Held for review','Record':r['Event ID'],'Name':r['Title'],'Evidence':r['Evidence URL']})
+ for name,items in [(master_names[1],orgs),(master_names[2],places)]:
+  for r in items:changes.append({'Database':name,'Action':'Held for verification','Record':'','Name':r['Name'],'Evidence':r['Evidence URL']})
+ write('change_report.csv',changes,['Database','Action','Record','Name','Evidence'])
+ return len(rows)-len(read(master_names[0]))
 
 def run():
  master_names=['Database_with_Keywords.csv','Search By Tool.csv','Search By Venue.csv']
@@ -373,8 +389,9 @@ def run():
  write('proposed_event_updates.csv',updates,['Event ID','Title','Old date','Observed date','Observed status','Evidence URL','Decision','Observed end date','Observed city','Evidence type'])
  write('research_coverage.csv',coverage,['Source Type','Name','Geography','URL','Checks','Successful checks','Candidates'])
  write('research_log.csv',logs,['Engine Version','Commit','Provider','URL','Status','Candidates'])
+ additions=stage(master_names,results,updates,orgs,places)
  integrity=all(hashlib.sha256((ROOT/n).read_bytes()).hexdigest()==h for n,h in hashes.items())
- (OUT/'research_summary.json').write_text(json.dumps({'version':VERSION,'threshold':THRESHOLD,'master_hashes_unchanged':integrity,'selected':len(jobs),'attempted':len(coverage),'by_source':dict(Counter(x['Source Type'] for x in coverage)),'verified_signals':len(results),'needs_review':len(pending),'rejected':len(invalid),'providers':len(orgs),'venues':len(places),'proposed_updates':len(updates)},indent=2))
+ (OUT/'research_summary.json').write_text(json.dumps({'version':VERSION,'completed_at':dt.datetime.now(dt.timezone.utc).isoformat(),'scope':'85-record pilot','staged_additions':additions,'threshold':THRESHOLD,'master_hashes_unchanged':integrity,'selected':len(jobs),'attempted':len(coverage),'by_source':dict(Counter(x['Source Type'] for x in coverage)),'verified_signals':len(results),'needs_review':len(pending),'rejected':len(invalid),'providers':len(orgs),'venues':len(places),'proposed_updates':len(updates)},indent=2))
  assert all(hashlib.sha256((ROOT/n).read_bytes()).hexdigest()==h for n,h in hashes.items()), 'Master file changed'
  print('Pilot complete; master hashes unchanged')
 
@@ -404,7 +421,7 @@ def self_test():
  assert STRONG.search('Future Armoured Vehicles Survivability')
  assert similar_event('Security & Policing 2027','Security and Policing 2027')
  assert not similar_event('Quantum conference','Food exhibition')
- print('V0.9 regression tests passed',flush=True)
+ print('V0.10 regression tests passed',flush=True)
 if __name__=='__main__':
  self_test()
  import sys
