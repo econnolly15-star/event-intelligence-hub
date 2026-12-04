@@ -9,9 +9,9 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parent
 OUT=ROOT/'research_results'; OUT.mkdir(exist_ok=True)
 TODAY=dt.date.today(); END=TODAY+dt.timedelta(days=365)
-UA='EventIntelligenceResearch/0.11'; session=requests.Session(); session.headers['User-Agent']=UA
+UA='EventIntelligenceResearch/0.12'; session=requests.Session(); session.headers['User-Agent']=UA
 logs=[]; robots={}; seen=set(); results=[]; rejected=[]; accepted_keys=set(); accepted_urls=set(); page_cache={}
-VERSION='0.11'; COMMIT=os.getenv('GITHUB_SHA','local')
+VERSION='0.12'; COMMIT=os.getenv('GITHUB_SHA','local')
 def read(name):
  with (ROOT/name).open(encoding='utf-8-sig',newline='') as f:return list(csv.DictReader(f))
 def write(name, rows, fields):
@@ -336,19 +336,30 @@ def stage(master_names, results, updates, orgs, places):
  write('change_report.csv',changes,['Database','Action','Record','Name','Evidence'])
  return len(rows)-len(read(master_names[0]))
 
+def plan_jobs(existing,providers,venues,full=True):
+ jobs=[]
+ for kind,rows,region,url,name,uk,other in [('Database',existing,'Country','Event URL','Title/Name',15,5),('Provider',providers,'World Region','Home Page URL','Search By',40,10),('Venue',venues,'Country','Home Page URL','Name',12,3)]:
+  jobs.extend((kind,r,region,url,name) for r in (rows if full else select(rows,region,url,uk,other)))
+ return sorted(jobs,key=lambda j:not is_uk(j[1].get(j[2],'')))
+
+def batch_plan():
+ jobs=plan_jobs(read('Database_with_Keywords.csv'),read('Search By Tool.csv'),read('Search By Venue.csv'))
+ uk=sum(is_uk(j[1].get(j[2],'')) for j in jobs)
+ def ranges(a,b):return [{'start':i,'count':min(25,b-i)} for i in range(a,b,25)]
+ return {'uk':ranges(0,uk),'other':ranges(uk,len(jobs)),'total':len(jobs)}
+
 def run():
  master_names=['Database_with_Keywords.csv','Search By Tool.csv','Search By Venue.csv']
  hashes={n:hashlib.sha256((ROOT/n).read_bytes()).hexdigest() for n in master_names}
  global existing,fields,current_provider
  existing=read('Database_with_Keywords.csv'); fields=list(existing[0]); providers=read('Search By Tool.csv'); venues=read('Search By Venue.csv')
  accepted_keys.update(identity(r) for r in existing)
- jobs=[]
- for kind,rows,region,url,name,uk,other in [('Database',existing,'Country','Event URL','Title/Name',15,5),('Provider',providers,'World Region','Home Page URL','Search By',40,10),('Venue',venues,'Country','Home Page URL','Name',12,3)]:
-  jobs.extend((kind,r,region,url,name) for r in (rows if os.getenv('RESEARCH_SCOPE')=='full' else select(rows,region,url,uk,other)))
- jobs.sort(key=lambda j:not is_uk(j[1].get(j[2],'')))
+ jobs=plan_jobs(existing,providers,venues,os.getenv('RESEARCH_SCOPE')=='full')
+ total_jobs=len(jobs); offset=int(os.getenv('BATCH_START','0')); count=int(os.getenv('BATCH_COUNT',str(total_jobs)))
+ jobs=jobs[offset:offset+count]
  coverage=[]; updates=[]; orgs=[]; places=[]; observations=[]
  for kind,r,region,urlcol,namecol in jobs:
-  name=r[namecol]; current_provider=name; home=r[urlcol]; pages=[home]; first=len(logs); initial=len(results); ri=len(rejected); visited=set(); limit=3 if kind=='Database' else 12
+  name=r[namecol]; current_provider=name; home=r[urlcol]; pages=[home]; first=len(logs); initial=len(results); ri=len(rejected); visited=set(); limit=3 if kind=='Database' else 16
   for page in pages:
    if len(visited)>=limit:break
    if page in visited:continue
@@ -357,7 +368,9 @@ def run():
     soup=fetch(page);actual=soup.final_url;extract(soup,actual,name)
     if kind=='Database':updates.extend(monitor(r,soup,actual))
     status='OK: structured candidate' if len(results)>before else 'OK: '+html_extract(soup,actual,name)
-    if kind!='Database' and len(visited)<=3:pages.extend(x for x in links(soup,actual) if x not in pages)
+    if kind!='Database' and len(visited)<=6:
+     next_pages=[u.urljoin(actual,a['href']) for a in soup.select('a[rel~=next][href], a.pagination-next[href], a.next[href]') if u.urlsplit(u.urljoin(actual,a['href'])).netloc==u.urlsplit(actual).netloc]
+     pages.extend(x for x in next_pages+links(soup,actual) if x not in pages)
     if kind!='Database' and len(visited)==1:pages[4:4]=[x for x in sitemap_links(actual) if x not in pages]
     for tag in soup.find_all('script',type='application/ld+json'):
      try: events=list(nodes(json.loads(tag.string or tag.get_text())))
@@ -394,7 +407,7 @@ def run():
  write('research_log.csv',logs,['Engine Version','Commit','Provider','URL','Status','Candidates'])
  additions=stage(master_names,results,updates,orgs,places)
  integrity=all(hashlib.sha256((ROOT/n).read_bytes()).hexdigest()==h for n,h in hashes.items())
- (OUT/'research_summary.json').write_text(json.dumps({'version':VERSION,'completed_at':dt.datetime.now(dt.timezone.utc).isoformat(),'scope':'full research' if os.getenv('RESEARCH_SCOPE')=='full' else '85-record pilot','staged_additions':additions,'threshold':THRESHOLD,'master_hashes_unchanged':integrity,'successful_records':sum(x['Successful checks']>0 for x in coverage),'publication_status':'staged only','selected':len(jobs),'attempted':len(coverage),'by_source':dict(Counter(x['Source Type'] for x in coverage)),'verified_signals':len(results),'needs_review':len(pending),'rejected':len(invalid),'providers':len(orgs),'venues':len(places),'proposed_updates':len(updates)},indent=2))
+ (OUT/'research_summary.json').write_text(json.dumps({'version':VERSION,'completed_at':dt.datetime.now(dt.timezone.utc).isoformat(),'scope':'full research' if os.getenv('RESEARCH_SCOPE')=='full' else '85-record pilot','staged_additions':additions,'threshold':THRESHOLD,'master_hashes_unchanged':integrity,'successful_records':sum(x['Successful checks']>0 for x in coverage),'publication_status':'staged only','batch_start':offset,'total_eligible':total_jobs,'selected':len(jobs),'attempted':len(coverage),'by_source':dict(Counter(x['Source Type'] for x in coverage)),'verified_signals':len(results),'needs_review':len(pending),'rejected':len(invalid),'providers':len(orgs),'venues':len(places),'proposed_updates':len(updates)},indent=2))
  assert all(hashlib.sha256((ROOT/n).read_bytes()).hexdigest()==h for n,h in hashes.items()), 'Master file changed'
  print('Pilot complete; master hashes unchanged')
 
@@ -424,8 +437,9 @@ def self_test():
  assert STRONG.search('Future Armoured Vehicles Survivability')
  assert similar_event('Security & Policing 2027','Security and Policing 2027')
  assert not similar_event('Quantum conference','Food exhibition')
- print('V0.11 regression tests passed',flush=True)
+ print('V0.12 regression tests passed',file=__import__('sys').stderr,flush=True)
 if __name__=='__main__':
  self_test()
  import sys
- if '--self-test' not in sys.argv:run()
+ if '--plan' in sys.argv:print(json.dumps(batch_plan()))
+ elif '--self-test' not in sys.argv:run()
