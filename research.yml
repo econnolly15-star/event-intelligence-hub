@@ -1,0 +1,44 @@
+name: Event research pilot
+on:
+  schedule:
+    - cron: '0 3 1 * *'
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Research scope
+        type: choice
+        options: [pilot, full]
+        default: pilot
+permissions:
+  contents: write
+concurrency:
+  group: event-intelligence-research
+  cancel-in-progress: false
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      RESEARCH_SCOPE: ${{ github.event_name == 'schedule' && 'full' || inputs.scope || 'pilot' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests beautifulsoup4 python-dateutil
+      - run: python research.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: event-research-results
+          path: research_results/
+          retention-days: 30
+      - name: Publish research timestamp only
+        if: success()
+        run: |
+          cp research_results/research_summary.json research_summary.json
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add research_summary.json
+          git diff --cached --quiet || git commit -m 'Publish research summary'
+          git push
