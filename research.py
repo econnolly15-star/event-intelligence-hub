@@ -9,9 +9,9 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parent
 OUT=ROOT/'research_results'; OUT.mkdir(exist_ok=True)
 TODAY=dt.date.today(); END=TODAY+dt.timedelta(days=365)
-UA='EventIntelligenceResearch/0.10'; session=requests.Session(); session.headers['User-Agent']=UA
+UA='EventIntelligenceResearch/0.11'; session=requests.Session(); session.headers['User-Agent']=UA
 logs=[]; robots={}; seen=set(); results=[]; rejected=[]; accepted_keys=set(); accepted_urls=set(); page_cache={}
-VERSION='0.10'; COMMIT=os.getenv('GITHUB_SHA','local')
+VERSION='0.11'; COMMIT=os.getenv('GITHUB_SHA','local')
 def read(name):
  with (ROOT/name).open(encoding='utf-8-sig',newline='') as f:return list(csv.DictReader(f))
 def write(name, rows, fields):
@@ -319,8 +319,11 @@ def select(rows, region, url, uk_count, other_count):
 
 def stage(master_names, results, updates, orgs, places):
  staged=OUT/'staged'; staged.mkdir(exist_ok=True)
- changes=[]; rows=read(master_names[0]); used={r['Event ID'] for r in rows}; seq=max([int(x[4:]) for x in used if re.fullmatch(r'EVT-\d+',x)]+[0]); keys={identity(r) for r in rows}
+ changes=[]; rows=read(master_names[0]); assert len({r['Event ID'] for r in rows})==len(rows), 'Duplicate master Event IDs'; used={r['Event ID'] for r in rows}; seq=max([int(x[4:]) for x in used if re.fullmatch(r'EVT-\d+',x)]+[0]); keys={identity(r) for r in rows}
+ date_counts=Counter((r.get('Research Provider'),date_key(r['Start Date'])) for r in results)
  for r in results:
+  if date_counts[(r.get('Research Provider'),date_key(r['Start Date']))]>=3:
+   changes.append({'Database':master_names[0],'Action':'Held: repeated date cluster','Record':'','Name':r['Title/Name'],'Evidence':r['Event URL']});continue
   if identity(r) in keys or int(r['Validation Score'])<75 or int(r['Score Breakdown'].split('/')[0])<15:continue
   seq+=1; new={k:r.get(k,'') for k in fields}; new['Event ID']=f'EVT-{seq:04d}'; new['Date Added']=TODAY.strftime('%d %B %Y'); rows.append(new); keys.add(identity(new)); changes.append({'Database':master_names[0],'Action':'Proposed addition','Record':new['Event ID'],'Name':new['Title/Name'],'Evidence':new['Event URL']})
  for name,records in [(master_names[0],rows),(master_names[1],read(master_names[1])),(master_names[2],read(master_names[2]))]:
@@ -341,7 +344,7 @@ def run():
  accepted_keys.update(identity(r) for r in existing)
  jobs=[]
  for kind,rows,region,url,name,uk,other in [('Database',existing,'Country','Event URL','Title/Name',15,5),('Provider',providers,'World Region','Home Page URL','Search By',40,10),('Venue',venues,'Country','Home Page URL','Name',12,3)]:
-  jobs.extend((kind,r,region,url,name) for r in select(rows,region,url,uk,other))
+  jobs.extend((kind,r,region,url,name) for r in (rows if os.getenv('RESEARCH_SCOPE')=='full' else select(rows,region,url,uk,other)))
  jobs.sort(key=lambda j:not is_uk(j[1].get(j[2],'')))
  coverage=[]; updates=[]; orgs=[]; places=[]; observations=[]
  for kind,r,region,urlcol,namecol in jobs:
@@ -391,7 +394,7 @@ def run():
  write('research_log.csv',logs,['Engine Version','Commit','Provider','URL','Status','Candidates'])
  additions=stage(master_names,results,updates,orgs,places)
  integrity=all(hashlib.sha256((ROOT/n).read_bytes()).hexdigest()==h for n,h in hashes.items())
- (OUT/'research_summary.json').write_text(json.dumps({'version':VERSION,'completed_at':dt.datetime.now(dt.timezone.utc).isoformat(),'scope':'85-record pilot','staged_additions':additions,'threshold':THRESHOLD,'master_hashes_unchanged':integrity,'selected':len(jobs),'attempted':len(coverage),'by_source':dict(Counter(x['Source Type'] for x in coverage)),'verified_signals':len(results),'needs_review':len(pending),'rejected':len(invalid),'providers':len(orgs),'venues':len(places),'proposed_updates':len(updates)},indent=2))
+ (OUT/'research_summary.json').write_text(json.dumps({'version':VERSION,'completed_at':dt.datetime.now(dt.timezone.utc).isoformat(),'scope':'full research' if os.getenv('RESEARCH_SCOPE')=='full' else '85-record pilot','staged_additions':additions,'threshold':THRESHOLD,'master_hashes_unchanged':integrity,'successful_records':sum(x['Successful checks']>0 for x in coverage),'publication_status':'staged only','selected':len(jobs),'attempted':len(coverage),'by_source':dict(Counter(x['Source Type'] for x in coverage)),'verified_signals':len(results),'needs_review':len(pending),'rejected':len(invalid),'providers':len(orgs),'venues':len(places),'proposed_updates':len(updates)},indent=2))
  assert all(hashlib.sha256((ROOT/n).read_bytes()).hexdigest()==h for n,h in hashes.items()), 'Master file changed'
  print('Pilot complete; master hashes unchanged')
 
@@ -421,7 +424,7 @@ def self_test():
  assert STRONG.search('Future Armoured Vehicles Survivability')
  assert similar_event('Security & Policing 2027','Security and Policing 2027')
  assert not similar_event('Quantum conference','Food exhibition')
- print('V0.10 regression tests passed',flush=True)
+ print('V0.11 regression tests passed',flush=True)
 if __name__=='__main__':
  self_test()
  import sys
